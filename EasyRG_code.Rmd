@@ -12,6 +12,7 @@ output: html_document
 input_folder = "FILL IN THE INPUT FOLDER PATH HERE"
 input_metadata = "FILL IN THE METADATA PATH HERE"
 output_folder = "FILL IN THE OUTPUT FOLDER PATH HERE"
+output_name = "output" #Excel workbook name, with or without .xlsx.
 
 #Please set your parameters here.
 
@@ -44,15 +45,32 @@ high_certainty = TRUE
 lowpass = 25
 highpass = 3
 
-#Time settings
-#Our standard ffERG programs make 512 measurements over 350 milliseconds. If you have other settings, change them here.
+#Roland sample spacing and count come from each group's Dist[s] and Length fields.
+#Set the time from the start of the sweep to the flash, in milliseconds.
+#The configured time is used directly, even if it falls between two samples.
+#Only settings for adaptation types present in the flash data are used.
+scotopic_prestimulus_ms = 20
+photopic_prestimulus_ms = 16
 
+#Initial interval used to center flicker traces and exclude early maxima.
+flicker_start_ms = 20
+
+#Timing for preprocessed workbooks. Roland CSVs use the timing in their headers.
 nr_timepoints = 512
 timespan_perwave = 350
 
 #If you have incompatible raw data and are uploading pre-processed data, set this to TRUE 
 
 incompatible_data = FALSE
+
+if (length(output_name) != 1L || is.na(output_name) || !nzchar(trimws(output_name)) ||
+    grepl("/", output_name, fixed = TRUE) || grepl("\\", output_name, fixed = TRUE)) {
+  stop("Set output_name to a workbook name. Set its folder in output_folder.")
+}
+output_workbook = file.path(output_folder, output_name)
+if (!grepl("[.]xlsx$", output_name, ignore.case = TRUE)) {
+  output_workbook = paste0(output_workbook, ".xlsx")
+}
 ```
 
 ```{r setup, include=FALSE}
@@ -76,172 +94,166 @@ library(DescTools)
 knitr::opts_chunk$set(echo=FALSE, message=FALSE, warning=FALSE)
 ```
 
-```{r load_data, results='hide'}
-#load all the raw data
+```{r roland_import, include=FALSE}
+read_roland = function(file) {
+  # Roland rows have different widths. Keep the first three fields and put the rest
+  # of each row in ...4. Rows are split directly because spreadsheet programs such as
+  # Excel pad every row, including the first, with trailing commas when saving a CSV.
+  lines = sub("[,[:space:]]+$", "", readLines(file, warn = FALSE))[-1L]
+  fields = str_match(lines[nzchar(lines)], "^([^,]*),?([^,]*),?([^,]*),?(.*)$")
+  raw = tibble(Clinic = fields[, 2], Address = fields[, 3], Operator = fields[, 4],
+               `...4` = fields[, 5]) %>%
+    mutate(across(everything(), ~ na_if(str_trim(.x), "")))
+  group_rows = which(raw$Clinic == "Plots of Group")
+  channel_headers = which(raw$Clinic == "Chan" & raw$Operator == "Range(+/-[V])")
+  patient_headers = which(raw$Clinic == "Patient")
+  if (!length(group_rows) || !length(patient_headers)) {
+    stop(basename(file), ": expected Roland patient and plot group headers.")
+  }
 
-if(incompatible_data == FALSE){
-files = list.files(path = input_folder, full.names = TRUE)
+  map_dfr(seq_along(group_rows), function(group_index) {
+    group_row = group_rows[group_index]
+    group_name = raw$Operator[group_row]
+    group_context = paste0(basename(file), ", group ", raw$Address[group_row],
+                           " (", group_name, ")")
+    next_group = c(group_rows, nrow(raw) + 1L)[group_index + 1L]
+    previous_group = c(0L, group_rows)[group_index]
+    patient_row = tail(patient_headers[patient_headers < group_row], 1L) + 1L
+    channel_header = tail(channel_headers[channel_headers > previous_group &
+                                            channel_headers < group_row], 1L)
+    if (!length(patient_row) || !length(channel_header) || channel_header + 1L >= group_row) {
+      stop(group_context, ": missing patient or channel metadata.")
+    }
 
-files_unique = files[!duplicated(basename(files))]
+    timing_row = group_row + 1L
+    count = suppressWarnings(as.numeric(raw$Address[timing_row]))
+    interval_ms = 1000 * suppressWarnings(as.numeric(sub(",.*", "", raw$...4[timing_row])))
+    if (!isTRUE(raw$Clinic[timing_row] == "Length" && raw$Operator[timing_row] == "Dist[s]") ||
+        !is.finite(count) || count < 3 || count != floor(count) ||
+        !is.finite(interval_ms) || interval_ms <= 0) {
+      stop(group_context, ": expected a valid Length and positive Dist[s].")
+    }
 
-raw_data = files_unique %>% 
-  map_dfr(~ read_csv(.x, show_col_types = FALSE))
+    channel_rows = seq.int(channel_header + 1L, group_row - 1L)
+    channel_names = raw$Address[channel_rows]
+    frequency = suppressWarnings(as.numeric(sub(".*,", "", sub(",+$", "", raw$...4[channel_rows]))))
+    if (anyNA(channel_names) || anyDuplicated(channel_names) || any(!is.finite(frequency))) {
+      stop(group_context, ": invalid channel names or stimulus frequencies.")
+    }
 
-}else if(incompatible_data == TRUE){
-df = read.xlsx(input_folder, sheetIndex = 1)
+    offset_header = which(raw$Clinic == "Chan" & raw$Operator == "Offset" &
+                            seq_len(nrow(raw)) > timing_row & seq_len(nrow(raw)) < next_group)
+    if (length(offset_header) != 1L || offset_header + 1L >= next_group) {
+      stop(group_context, ": missing Roland raw sample rows.")
+    }
+    sample_rows = seq.int(offset_header + 1L, next_group - 1L)
+    end_of_samples = match(FALSE, str_detect(raw$Clinic[sample_rows], "^[0-9]+$") %in% TRUE)
+    if (!is.na(end_of_samples)) {
+      sample_rows = head(sample_rows, end_of_samples - 1L)
+    }
+    if (!setequal(raw$Address[sample_rows], channel_names)) {
+      stop(group_context, ": raw sample rows do not match the channel metadata.")
+    }
+
+    samples = tibble(
+      Measurement_type = raw$Address[sample_rows],
+      offset = suppressWarnings(as.numeric(raw$Operator[sample_rows])),
+      Volt = strsplit(raw$...4[sample_rows], ",", fixed = TRUE)
+    ) %>%
+      unnest_longer(Volt, indices_to = "position") %>%
+      mutate(Sample = offset + position - 1L,
+             Volt = suppressWarnings(as.numeric(Volt))) %>%
+      arrange(Measurement_type, Sample)
+
+    samples %>%
+      group_by(Measurement_type) %>%
+      group_modify(function(trace, key) {
+        if (!isTRUE(all.equal(trace$Sample, seq_len(count))) || any(!is.finite(trace$Volt))) {
+          stop(group_context, ", ", key$Measurement_type,
+               ": expected ", count, " finite samples with contiguous offsets starting at 1.")
+        }
+        trace
+      }) %>%
+      ungroup() %>%
+      transmute(
+        source_file = basename(file), group_row = group_row, group_name = group_name,
+        identifier = raw$Clinic[patient_row],
+        PatId = sub(".*,", "", sub(",[^,]*$", "", raw$...4[patient_row])),
+        Measurement_type, StimFreq = frequency[match(Measurement_type, channel_names)],
+        sample_interval_ms = interval_ms, Sample, Volt,
+        Time = (Sample - 1L) * sample_interval_ms
+      )
+  })
 }
+```
 
+```{r load_data, results='hide'}
 patient_info = read.xlsx(input_metadata, sheetIndex = 1)
 patient_info = patient_info[-c(8)]
-```
 
-```{r prep_data}
-#prepare the data
-
-if (incompatible_data == FALSE){
-
-#this line of code works as follows: it scans the column 'clinic' until it finds the term 'Patient', then it pastes the line below (which is the patient number and is variable) in our new column "patient".
-data = raw_data
-data$patient  = ifelse(dplyr::lag(raw_data$Clinic,1,default = "NA") == "Patient",raw_data$Clinic,NA)
-
-#do the same for the date
-data$date  = ifelse(dplyr::lag(raw_data$...4,1,default = "NA") =="DateOfBirth,TestDate,PatId",raw_data$...4,NA)
-
-#finding the range that is used by the system
-range_nr  = ifelse(dplyr::lag(raw_data$Operator,1,default = "NA") =="Range(+/-[V])",raw_data$Operator,NA)
-range_nr = range_nr[!is.na(range_nr)]
-range_nr = unique(range_nr)
-
-#fill all the line of codes in between different patient numbers with the last seen patient number.
-data = data %>%
-  fill(patient) 
-
-#do the same for the date
-data = data %>%
-  fill(date) 
-
-#find the stimfreq from the metadata rows
-data = data %>%
-  mutate(
-    StimFreq = ifelse(
-      Operator == range_nr,
-      as.numeric(str_extract(...4, "[0-9.]+(?=,$)")),
-      NA_real_
-    )
-  )
-
-
-#in this chunk of code we do the following:
-#1. in the column StimFreq, we find all numerical values that are back-to-back, until we reach an NA value
-#2. We repeat the sequence of numbers 4 times in order
-#3. Then we continue going down column StimFreq again until we find new numerical values
-#4. Repeat until all numerical values were found
-#5. Remove all NAs from the output
-
-x = data$StimFreq
-
-freqval = c()
-i = 1
-n = length(x)
-
-while (i <= n) {
-  
-  # Step 1: get block of non-NA values
-  if (!is.na(x[i])) {
-    block_start = i
-    
-    while (i <= n && !is.na(x[i])) {
-      i = i + 1
-    }
-    
-    block = x[block_start:(i-1)]
-    
-    # Step 2: repeat block 4 times
-    freqval = c(freqval, rep(block, 4))
-    
-  } else {
-    # skip NA rows
-    freqval = c(freqval, x[i])
-    i = i + 1
+if (incompatible_data == FALSE) {
+  files = list.files(path = input_folder, pattern = "[.]csv$", full.names = TRUE, ignore.case = TRUE)
+  if (!length(files)) {
+    stop("No Roland CSV files found in ", input_folder, ".")
   }
-}
-##
+  df = map_dfr(files, read_roland) %>%
+    dplyr::filter(!str_detect(Measurement_type, "Pause"))
+  df = merge(df, unique(patient_info[c("identifier", "PatId")]), by = c("identifier", "PatId"))
+  if (!nrow(df)) {
+    stop("No Roland waveforms matched the metadata by identifier and PatId.")
+  }
 
-freqval = na.omit(freqval)
-
-
-#change labels of columns
-names(data)[names(data) == "Address"] = "Measurement_type"
-names(data)[names(data) == "...4"] = "Volt"
-
-#keep only rows that contain actual measurements (removes titles and summaries). 
-#The "Operator !=" command is to remove the lines that give the estimation of the a- and b-waves from the machine
-#And the voltage has to contain any number
-numbers = c("0", "1", "2", "3", "4", "5", "6", "7", "8", "9")
-data = data %>% dplyr::filter(grepl("-",Measurement_type) & Operator != range_nr & grepl(paste(numbers,collapse="|"), Volt))
-
-data$StimFreq = freqval
-
-#remove noise from the date 
-data$date = gsub("(.*),.*", "\\1", as.character(data$date))
-data$date = gsub(".*,","",as.character(data$date))
-
-#merge with patient data
-names(data)[names(data) == "patient"] = "identifier"
-names(data)[names(data) == "date"] = "PatId"
-
-data = merge(data,patient_info,by=c("identifier","PatId"))
-
-#remove the pause info
-data = data %>% dplyr::filter(!grepl("Pause",Measurement_type))
-
-}else if (incompatible_data == TRUE){
-  print("Pre-processed data was uploaded, moving to analysis.")
+  df = df %>%
+    group_by(source_file, group_row, Measurement_type) %>%
+    mutate(waveform_id = cur_group_id()) %>%
+    ungroup() %>%
+    arrange(waveform_id, Sample)
+} else {
+  df = read.xlsx(input_folder, sheetIndex = 1) %>%
+    mutate(waveform_id = row_number(), Volt = strsplit(as.character(Volt), ",", fixed = TRUE)) %>%
+    unnest(Volt) %>%
+    mutate(Volt = as.numeric(Volt)) %>%
+    na.omit() %>%
+    group_by(waveform_id) %>%
+    mutate(sample_interval_ms = timespan_perwave / nr_timepoints,
+           Time = row_number() * sample_interval_ms) %>%
+    ungroup()
+  print("Preprocessed data was uploaded, moving to analysis.")
 }
 
+df = df %>%
+  mutate(adaptation = str_to_lower(str_split_i(str_squish(Measurement_type), " ", 2)),
+         reference_ms = case_when(
+           StimFreq >= 1 ~ flicker_start_ms,
+           adaptation == "scotopic" ~ scotopic_prestimulus_ms,
+           adaptation == "photopic" ~ photopic_prestimulus_ms
+         ),
+         # Preprocessed workbooks keep the original baseline window, which includes the reference.
+         inclusive_baseline = incompatible_data)
+
+invalid_reference = df %>%
+  group_by(waveform_id) %>%
+  summarise(measurement = first(Measurement_type), reference = first(reference_ms),
+            start = min(Time), end = max(Time),
+            inclusive = first(inclusive_baseline), .groups = "drop") %>%
+  dplyr::filter(!is.finite(reference) | reference < start | reference >= end |
+                  (!inclusive & reference == start))
+if (nrow(invalid_reference)) {
+  stop("Set a pre-stimulus time with baseline and post-stimulus samples for: ",
+       paste(unique(invalid_reference$measurement), collapse = ", "), ".")
+}
+
+waveform_keys = c("waveform_id", "identifier", "Measurement_type", "StimFreq", "PatId")
+df$Volt = df$Volt * 1000000
 ```
-
 
 # Data plots
 
 ### Raw data
 
-```{r create_df} 
-
-#calculate the different timepoints in ms
-time_jumps = timespan_perwave/nr_timepoints
-time_points = seq(from = 0, to = timespan_perwave, by = time_jumps)
-time_points = time_points[-c(1)] #0 is not included.
-
-#make dataframe with timepoints and the volt measurements.
-
-if (incompatible_data == FALSE){
-#order the data so we don't mess up the graph
-data = data[order(data$Operator),]
-
-#combine all the rows that belong to 1 singular measurement into 1 row
-df = data %>%
-  group_by(identifier, Measurement_type, StimFreq, PatId) %>%
-  summarise(Volt = str_c(Volt, collapse = ","))
-
-} 
-
-#make every separate voltage measurement a separate row. this is automatically in order.
-df = df %>% 
-  mutate(Volt = strsplit(as.character(Volt), ",")) %>%
-  unnest(Volt)
-
-#remove NAs
-df$Volt = as.numeric(df$Volt)
-df = na.omit(df)
-
-df$Volt = df$Volt * 1000000
-
-#add timepoints
-df$Time = rep_len(time_points, length.out = length(df$Volt))
-
+```{r create_df}
 #quick plot to test data quality
-test_plot = ggplot(data=df, aes(x=Time, y=Volt, color=PatId)) +
+test_plot = ggplot(data=df, aes(x=Time, y=Volt, color=PatId, group=waveform_id)) +
   facet_grid(Measurement_type+StimFreq~identifier)+
   geom_line(show.legend = FALSE)
 test_plot
@@ -251,34 +263,20 @@ test_plot
 ### Zero-centered data
 
 ```{r zero_center} 
-#filtering the data by zero-centering and applying two low-pass filters.
+#Use the samples before each waveform's reference as its baseline.
+subtract_value = df %>%
+  dplyr::filter(Time < reference_ms | (inclusive_baseline & Time == reference_ms)) %>%
+  group_by(across(all_of(waveform_keys))) %>%
+  summarise(subtract_val = mean(Volt), sd_val = sd(Volt), .groups = "drop")
 
-#calculate avg voltage of measurements before flash (<20ms)
-subtract_data = df%>%
-  group_by(identifier, Measurement_type, StimFreq, PatId)%>%
-  dplyr::filter(Time <= 20)
-
-#take the average of each group and make new column subtract_val with this value
-subtract_value = subtract_data%>%
-  group_by(identifier, Measurement_type, StimFreq, PatId)%>%
-  mutate(subtract_val = mean(Volt, na.rm=TRUE), sd_val = sd(Volt, na.rm=TRUE))
-
-#remove rows that specify things we dont need (we only want the patient, measurement, and date to be associated with a certain subtract value)
-subtract_value = subset(subtract_value, select = -c(Volt, Time) )
-
-#remove duplicate rows
-subtract_value= unique(subtract_value)
-
-#merge the regular data frame with the subtract value to get zero-centered (0c) data
-df_0c = merge(df,subtract_value,by=c("identifier","Measurement_type", "StimFreq", "PatId"))
-
-df_0c$Volt_0c = df_0c$Volt-df_0c$subtract_val
-
-df_0c = subset(df_0c, select = -c(Volt, sd_val) )
+df_0c = df %>%
+  left_join(select(subtract_value, waveform_id, subtract_val), by = "waveform_id") %>%
+  mutate(Volt_0c = Volt - subtract_val) %>%
+  select(-Volt)
 
 #simple plot of zero-centered data
 if (plot_all == TRUE){
-test_plot_0c = ggplot(data=df_0c, aes(x=Time, y=Volt_0c, color=PatId)) +
+test_plot_0c = ggplot(data=df_0c, aes(x=Time, y=Volt_0c, color=PatId, group=waveform_id)) +
   facet_grid(Measurement_type+StimFreq~identifier)+
   geom_line(show.legend = FALSE)
 
@@ -291,157 +289,79 @@ df_oneflash = df_0c %>% dplyr::filter(StimFreq < 1 ) #stimfreq >1 means it is a 
 
 ```
 
-```{r}
-if (remove_artifacts == TRUE) {
-#First artifact score: baseline instability
-artifact_baseline = subtract_value %>% dplyr::filter(sd_val >= 0.000005)
+```{r score_artifacts, include=FALSE}
+to_remove = NULL
+if (remove_artifacts) {
+  artifact_scores = df_0c %>%
+    group_by(across(all_of(waveform_keys))) %>%
+    arrange(Time, .by_group = TRUE) %>%
+    summarise(
+      start_mean = mean(Volt_0c[Time - min(Time) < 20]),
+      end_mean = mean(Volt_0c[max(Time) - Time < 20]),
+      net_change = abs(end_mean - start_mean),
+      total_movement = sum(abs(diff(Volt_0c))),
+      drift_ratio = if (total_movement > 0) net_change / total_movement else 0,
+      .groups = "drop"
+    ) %>%
+    left_join(select(subtract_value, waveform_id, sd_val), by = "waveform_id") %>%
+    mutate(
+      # Voltages are in µV here. The original voltage thresholds were 5e-6 and 2e-4 V.
+      baseline_flag = as.integer(StimFreq < 1 & coalesce(sd_val >= 5, FALSE)),
+      drift_flag = 2L * as.integer(drift_ratio > 0.25),
+      slope_flag = as.integer(net_change > 200),
+      artifact_score = baseline_flag + drift_flag + slope_flag
+    ) %>%
+    select(all_of(waveform_keys), baseline_flag, drift_flag, slope_flag, artifact_score)
 
-artifact_df = df_0c
-#Calculating some features of the waveforms
-waveform_features <- artifact_df %>%
-  arrange(identifier, Measurement_type, StimFreq, PatId, Time) %>%
-  group_by(identifier, Measurement_type, StimFreq, PatId) %>%
-  summarise(
-    
-    # overall slope
-    slope = coef(lm(Volt_0c ~ Time))[2],
-    
-    # change from beginning to end
-    baseline = mean(Volt_0c[1:20], na.rm = TRUE),
-    end_value = mean(tail(Volt_0c, 20), na.rm = TRUE),
-    drift = end_value - baseline,
-    
-    # how much of the total movement is in one direction
-    net_change = abs(end_value - baseline),
-    total_movement = sum(abs(diff(Volt_0c)), na.rm = TRUE),
-    drift_ratio = net_change / total_movement,
-    
-    .groups = "drop"
-  )
+  minimum_score = if (high_certainty) 2L else 1L
+  to_remove = dplyr::filter(artifact_scores, artifact_score >= minimum_score)
 
-#Second artifact score: drift ratio (drift normalized to total movement of the waveform)
-artifact_drift = waveform_features %>% dplyr::filter(drift_ratio > 0.25)
-
-#Third artifact score: directionality
-artifact_slope = waveform_features %>% dplyr::filter(net_change > 0.0002 | net_change < -0.0002)
-
-
-a1 <- artifact_baseline %>%
-  distinct(identifier, Measurement_type, StimFreq, PatId) %>%
-  mutate(baseline_flag = if_else(StimFreq < 1, 1, 0))
-
-a2 <- artifact_drift %>%
-  distinct(identifier, Measurement_type, StimFreq, PatId) %>%
-  mutate(drift_flag = 2)
-
-a3 <- artifact_slope %>%
-  distinct(identifier, Measurement_type, StimFreq, PatId) %>%
-  mutate(slope_flag = 1)
-
-
-artifact_scores <- full_join(
-  a1, a2,
-  by = c("identifier", "Measurement_type", "StimFreq", "PatId")
-) %>%
-  full_join(
-    a3,
-    by = c("identifier", "Measurement_type", "StimFreq", "PatId")
-  ) %>%
-  mutate(
-    across(ends_with("_flag"), ~ replace_na(.x, 0)),
-    artifact_score = baseline_flag + drift_flag + slope_flag
-  )
-
-high_artifact_chance = artifact_scores %>% dplyr::filter(artifact_score >= 2)
-low_artifact_chance = artifact_scores %>% dplyr::filter(artifact_score == 1)
-
-high_artifact_chance_df = merge(df_0c,high_artifact_chance,by=c("identifier","Measurement_type", "StimFreq", "PatId"))
-low_artifact_chance_df = merge(df_0c,low_artifact_chance,by=c("identifier","Measurement_type", "StimFreq", "PatId"))
+  # To retain a flagged waveform, exclude its waveform_id from to_remove here.
 }
 ```
 
-### If artifacts were removed automatically, they will be plotted here:
+### Automated artifact removal
 
-```{r}
-if (remove_artifacts == TRUE) {
-#create dataframe containing the artifacts that should be removed
-#you can easily modify this dataframe to contain more or less waveforms if you want to manually adjust anything.
-
-if (high_certainty == TRUE){
-to_remove = high_artifact_chance
-
-high_artifact_chance_plot = ggplot(data=high_artifact_chance_df, aes(x=Time, y=Volt_0c, color=PatId)) +
-  facet_grid(Measurement_type+StimFreq~identifier)+
-  geom_line(show.legend = FALSE)+
-  labs(title = "Removed waveforms (high-score waveforms only)")
-
-high_artifact_chance_plot
-
-}else{
-to_remove = rbind(high_artifact_chance, low_artifact_chance)
-
-low_certainty_df = merge(df_0c,to_remove,by=c("identifier","Measurement_type", "StimFreq", "PatId"))
-
-low_certainty_plot = ggplot(data=low_artifact_chance_df, aes(x=Time, y=Volt_0c, color=PatId)) +
-  facet_grid(Measurement_type+StimFreq~identifier)+
-  geom_line(show.legend = FALSE)+
-  labs(title = "Removed waveforms (low-score waveforms included)")
-
-low_certainty_plot
-
-}
-}
-```
-
-```{r}
-if (remove_artifacts == TRUE) {
-#Want to keep a waveform that is in the dataframe? Use the following code (remove the hashtag first):
-
-#to_remove = to_remove %>% dplyr::filter(identifier != "your identifier" | Measurement_type != "your measurement type" | PatId != "your PatId")
-  
-df_0c = df_0c %>%
-  anti_join(
-    to_remove,
-    by = c("identifier", "Measurement_type", "PatId", "StimFreq")
-  )
-  
-  print("Artifacts were removed. New dataset without artifacts:")
-  
-  test_plot_0c = ggplot(data=df_0c, aes(x=Time, y=Volt_0c, color=PatId)) +
-  facet_grid(Measurement_type+StimFreq~identifier)+
-  geom_line(show.legend = FALSE)
-
-  test_plot_0c
-  
-}else{
+```{r remove_artifacts}
+if (!remove_artifacts) {
   print("Artifacts were not automatically removed.")
-}
+} else if (!nrow(to_remove)) {
+  print("No waveforms met the artifact removal threshold.")
+} else {
+  removed_waveforms = semi_join(df_0c, to_remove, by = waveform_keys)
+  retained_waveforms = anti_join(df_0c, to_remove, by = waveform_keys)
+  if (!nrow(retained_waveforms) ||
+      (any(df_0c$StimFreq < 1) && !any(retained_waveforms$StimFreq < 1))) {
+    stop("Artifact removal left no single-flash waveforms for analysis. Review the removal settings.")
+  }
 
+  print(ggplot(removed_waveforms, aes(Time, Volt_0c, color = PatId, group = waveform_id)) +
+          facet_grid(Measurement_type + StimFreq ~ identifier) +
+          geom_line(show.legend = FALSE) +
+          labs(title = "Removed waveforms"))
+
+  df_0c = retained_waveforms
+  print(ggplot(df_0c, aes(Time, Volt_0c, color = PatId, group = waveform_id)) +
+          facet_grid(Measurement_type + StimFreq ~ identifier) +
+          geom_line(show.legend = FALSE) +
+          labs(title = "Waveforms after artifact removal"))
+}
 ```
 
+```{r filter}
+filter_waveform = function(voltage, sample_interval_ms, cutoff_hz, type) {
+  nyquist_hz = 500 / sample_interval_ms
+  coefficients = butter(4, cutoff_hz / nyquist_hz, type = type)
+  filtfilt(coefficients, voltage)
+}
 
-
-
-```{r filter} 
-df_oneflash = df_0c %>% dplyr::filter(StimFreq < 1 )
-
-#low-pass filter creation and usage
-#4th order, two-way
-
-nyquist = (nr_timepoints/(timespan_perwave/1000))/2
-
-bf1 = butter(4, lowpass/nyquist, type="low")
-
-Volt_lpf= filtfilt(bf1, df_oneflash$Volt_0c) #lpf = low-pass filtered
-
-bf2 = butter(4, highpass/nyquist, type="high")
-
-Volt_hpf= filtfilt(bf2, df_oneflash$Volt_0c) #hpf = high-pass filtered
-
-#add new data to our df
-df_oneflash$Volt_lpf= Volt_lpf
-df_oneflash$Volt_hpf= Volt_hpf
-
+df_oneflash = df_0c %>%
+  dplyr::filter(StimFreq < 1) %>%
+  group_by(waveform_id) %>%
+  arrange(Time, .by_group = TRUE) %>%
+  mutate(Volt_lpf = filter_waveform(Volt_0c, first(sample_interval_ms), lowpass, "low"),
+         Volt_hpf = filter_waveform(Volt_0c, first(sample_interval_ms), highpass, "high")) %>%
+  ungroup()
 ```
 
 ### Filtered data (flash)
@@ -455,19 +375,19 @@ df_oneflash$Volt_hpf= Volt_hpf
 #quick plots to check the filtering
 if (plot_all == TRUE){
   
-plot_0c = ggplot(data=df_oneflash, aes(x=Time, y=Volt_0c, color=PatId)) +
+plot_0c = ggplot(data=df_oneflash, aes(x=Time, y=Volt_0c, color=PatId, group=waveform_id)) +
   facet_grid(Measurement_type~identifier)+
   geom_line(show.legend = FALSE)
 
 plot_0c
 
-plot_lpf = ggplot(data=df_oneflash, aes(x=Time, y=Volt_lpf, color=PatId)) +
+plot_lpf = ggplot(data=df_oneflash, aes(x=Time, y=Volt_lpf, color=PatId, group=waveform_id)) +
   facet_grid(Measurement_type~identifier)+
   geom_line(show.legend = FALSE)
 
 plot_lpf
 
-plot_hpf = ggplot(data=df_oneflash, aes(x=Time, y=Volt_hpf, color=PatId)) +
+plot_hpf = ggplot(data=df_oneflash, aes(x=Time, y=Volt_hpf, color=PatId, group=waveform_id)) +
   facet_grid(Measurement_type~identifier)+
   geom_line(show.legend = FALSE)
 
@@ -498,7 +418,7 @@ all_traces %>%
   map(~ {
     group_name = unique(.x$identifier)
     
-    ggplot(.x, aes(x = Time, y = Volt_0c, color = as.factor(timespan))) +
+    ggplot(.x, aes(x = Time, y = Volt_0c, color = as.factor(timespan), group = waveform_id)) +
       geom_line() +
       facet_wrap(~ Measurement_info) +
       labs(title = group_name, legend = time_label)
@@ -511,112 +431,42 @@ all_traces %>%
 
 
 ```{r find_ab-waves}
-#finding a and b waves in the filtered data
+#Search within each trace to avoid using samples from another waveform.
+b_waves = df_oneflash %>%
+  group_by(waveform_id) %>%
+  dplyr::filter(row_number() %in% (which(diff(sign(diff(Volt_lpf))) == -2) + 1L),
+                Time > reference_ms) %>%
+  top_n(1, Volt_lpf) %>%
+  ungroup() %>%
+  select(all_of(waveform_keys), reference_ms, time_bwave = Time, bwave_true = Volt_0c)
 
-#find all peaks
-local_maximas = df_oneflash[which(diff(sign(diff(df_oneflash$Volt_lpf)))==-2)+1,]
-
-local_maximas = subset(local_maximas, select = c(identifier, Measurement_type, StimFreq, PatId, Volt_lpf, Time) )
-names(local_maximas)[names(local_maximas) == "Volt_lpf"] = "maximas"
-
-#keep only peaks that occured after the stimulus
-local_maximas = local_maximas %>%
-  dplyr::filter(Time>20)
-
-#find the highest peak (b-wave)
-b_waves = local_maximas %>%
-  group_by(identifier, Measurement_type, StimFreq, PatId)%>%
-  top_n(1, maximas) #highest peak
-
-#make a new df for the times of the b-waves
-bwave_time = b_waves
-
-names(bwave_time)[names(bwave_time) == "Time"] = "time_bwave"
-
-bwave_time = subset(bwave_time, select = -c(maximas) )
-
-#find valleys
-local_minimas = df_oneflash[which(diff(sign(diff(df_oneflash$Volt_hpf)))==+2)-1,]
-
-local_minimas = subset(local_minimas, select = c(identifier, Measurement_type, StimFreq, PatId, Volt_hpf, Time) )
-names(local_minimas)[names(local_minimas) == "Volt_hpf"] = "minimas"
-
-#add the b-wave time to the df, so we can compare the times (a-wave must be before the b-wave)
-local_minimas = merge(local_minimas,bwave_time,by=c("identifier","Measurement_type", "StimFreq", "PatId"))
-
-#make sure the a-wave is before the b-wave and after the stimulus
-a_waves = local_minimas %>%
-  dplyr::filter(Time>20&Time<time_bwave)
-
-#find the lowest valley (a-wave)
-a_waves = a_waves %>%
-  group_by(identifier, Measurement_type, StimFreq, PatId)%>%
-  top_n(1, -minimas) #deepest valleys
-
-  
-
-
+a_waves = df_oneflash %>%
+  group_by(waveform_id) %>%
+  # diff(sign(diff(x))) == 2 at position i marks a minimum at sample i + 1.
+  dplyr::filter(row_number() %in% (which(diff(sign(diff(Volt_hpf))) == 2) + 1L),
+                Time > reference_ms) %>%
+  ungroup() %>%
+  inner_join(select(b_waves, waveform_id, time_bwave), by = "waveform_id") %>%
+  dplyr::filter(Time < time_bwave) %>%
+  group_by(waveform_id) %>%
+  top_n(1, -Volt_hpf) %>%
+  ungroup() %>%
+  select(all_of(waveform_keys), time_bwave, time_awave = Time, awave_true = Volt_0c)
 ```
 
-
 ```{r data_waves, include=FALSE}
-#getting data for statistics
+#Filtered extrema pick sample positions. Amplitudes use the zero-centered
+#voltage at the corresponding sample, as before.
+#A trace without a detected peak still has a calibrated time axis and AUC.
+waves = df_oneflash %>%
+  distinct(across(all_of(waveform_keys)), reference_ms) %>%
+  left_join(b_waves, by = c(waveform_keys, "reference_ms")) %>%
+  left_join(a_waves, by = c(waveform_keys, "time_bwave"))
 
-#finding the true a-wave amplitude by interpolating the zero-centered data and looking up the timepoint we found on the filtered data.
-
-
-list_awave = list()
-
-for (i in 1:nrow(a_waves)){
-  row = a_waves[i,]
-  subset = dplyr::filter(df_0c, identifier == row$identifier & Measurement_type == row$Measurement_type & StimFreq == row$StimFreq & PatId == row$PatId)
-  print(nrow(subset))
-  awave_volt = approx(subset$Time, subset$Volt_0c, row$Time, method="linear")
-  list_awave[[i]] = awave_volt$y
-  print(ifelse(nrow(subset) == 512, "Done! Continuing...", "ERROR! Wrong number of measurements."))
+if (NA_zero == TRUE) {
+  waves$awave_true[is.na(waves$awave_true)] = 0
+  waves$bwave_true[is.na(waves$bwave_true)] = 0
 }
-print("Finished processing a-wave amplitudes")
-
-
-#finding the true b-wave amplitude by interpolating the zero-centered data and looking up the timepoint we found on the filtered data
-
-list_bwave = list()
-
-for (i in 1:nrow(b_waves)){
-  rowb = b_waves[i,]
-  subsetb = dplyr::filter(df_0c, identifier == rowb$identifier & Measurement_type == rowb$Measurement_type & StimFreq == rowb$StimFreq & PatId == rowb$PatId)
-  print(nrow(subsetb))
-  bwave_volt = approx(subsetb$Time, subsetb$Volt_0c, rowb$Time, method="linear")
-  list_bwave[[i]] = bwave_volt$y
-  print(ifelse(nrow(subset) == 512, "Done! Continuing...", "ERROR! Wrong number of measurements."))
-}
-print("Finished processing b-wave amplitudes")
-
-#optionally turn NA values to zero. You can set this at the start of the program.
-
-if (NA_zero == TRUE){
-  list_awave[is.na(list_awave)] = 0
-  list_bwave[is.na(list_bwave)] = 0
-  print("NA values were set to zero.")
-} else {
-  print("NA values were maintained.")
-}
-
-#calculate b-wave amplitude
-
-list_awave = unlist(list_awave)
-list_bwave = unlist(list_bwave)
-
-#create the dataframe with our points of interest!
-
-a_waves$awave_true = list_awave
-b_waves$bwave_true = list_bwave
-
-names(b_waves)[names(b_waves) == "Time"] = "time_bwave"
-names(a_waves)[names(a_waves) == "Time"] = "time_awave"
-a_waves = subset(a_waves, select = -c(time_bwave) )
-
-waves = merge(a_waves, b_waves, by=c("identifier", "Measurement_type", "StimFreq", "PatId"), all=TRUE)
 
 waves$NAto0 = waves$awave_true
 
@@ -641,7 +491,11 @@ if (no_negatives == TRUE){
   print("Negative b-wave values were maintained.")
 }
 
-ERG_data = data.frame(identifier = waves$identifier, Eye=waves$Measurement_type, StimFreq= waves$StimFreq, PatId =waves$PatId, awave = waves$awave_true, bwave = waves$bwave_true - waves$NAto0, bwave_abs =  waves$bwave_true, awave_imp_time = waves$time_awave-20, bwave_imp_time = waves$time_bwave-20, awave_abs_time = waves$time_awave, bwave_abs_time = waves$time_bwave)
+#The b-wave amplitude is measured from the a-wave trough. An absent b-wave (time_bwave is NA)
+#keeps its own value (0 or NA) instead of becoming the a-wave amplitude.
+waves$bwave_peak_to_trough = ifelse(is.na(waves$time_bwave), waves$bwave_true, waves$bwave_true - waves$NAto0)
+
+ERG_data = data.frame(waveform_id = waves$waveform_id, identifier = waves$identifier, Eye=waves$Measurement_type, StimFreq= waves$StimFreq, PatId =waves$PatId, awave = waves$awave_true, bwave = waves$bwave_peak_to_trough, bwave_abs =  waves$bwave_true, awave_imp_time = waves$time_awave - waves$reference_ms, bwave_imp_time = waves$time_bwave - waves$reference_ms, awave_abs_time = waves$time_awave, bwave_abs_time = waves$time_bwave)
 
 ERG_data$bwave[ERG_data$bwave < 0] = 0
 ERG_data$bwave_imp_time[ERG_data$bwave == 0] = NA
@@ -657,7 +511,7 @@ ERG_data = ERG_data %>% mutate (treatment =
 
 ERG_data = subset(ERG_data, select = -c(treatment_left, treatment_right) )
 
-ERG_data = ERG_data[c('identifier', 'gender', 'genotype', 'treatment', 'PatId', 'timespan', 'eye', 'type', 'stimulus', 'StimFreq', 'awave', 'bwave', 'bwave_abs', 'awave_imp_time', 'bwave_imp_time', 'awave_abs_time', 'bwave_abs_time')]
+ERG_data = ERG_data[c('waveform_id', 'identifier', 'gender', 'genotype', 'treatment', 'PatId', 'timespan', 'eye', 'type', 'stimulus', 'StimFreq', 'awave', 'bwave', 'bwave_abs', 'awave_imp_time', 'bwave_imp_time', 'awave_abs_time', 'bwave_abs_time')]
 ```
 
 ###Calculating and visualizing AUC
@@ -666,22 +520,12 @@ ERG_data = ERG_data[c('identifier', 'gender', 'genotype', 'treatment', 'PatId', 
 ```{r AUC, include=FALSE}
 
 
-list_AUC = list()
-
-for (i in 1:nrow(waves)){
-  rowAUC = waves[i,]
-  subsetAUC = dplyr::filter(df_0c, identifier == rowAUC$identifier & Measurement_type == rowAUC$Measurement_type & StimFreq == rowAUC$StimFreq & PatId == rowAUC$PatId)
-  print(nrow(subsetAUC))
-  xAUC = subsetAUC$Time
-  yAUC = abs(subsetAUC$Volt_0c)
-  AUC = AUC(xAUC, yAUC)
-  list_AUC[[i]] = AUC
-  print(ifelse(nrow(subset) == 512, "Done! Continuing...", "ERROR! Wrong number of measurements."))
-}
-
-list_AUC = unlist(list_AUC)
-
-ERG_data$AUC = list_AUC
+waveform_auc = df_oneflash %>%
+  group_by(waveform_id) %>%
+  summarise(AUC = DescTools::AUC(Time, abs(Volt_0c)), .groups = "drop")
+ERG_data = ERG_data %>%
+  left_join(waveform_auc, by = "waveform_id") %>%
+  select(-waveform_id)
 
 ERG_data$timespan = as.factor(ERG_data$timespan)
 
@@ -706,195 +550,146 @@ auc_pic
 3. high-pass filtered
 
 ```{r flicker_filter} 
+df_flicker = df_0c %>% dplyr::filter(StimFreq > 1)
+has_flicker = nrow(df_flicker) > 0L
 
-#now selecting flicker data
+if (has_flicker) {
+  plot_flicker = ggplot(data=df_flicker, aes(x=Time, y=Volt_0c, color=PatId, group=waveform_id)) +
+    facet_grid(Measurement_type~identifier)+
+    geom_line(show.legend = FALSE)
 
-df_flicker = df_0c %>% dplyr::filter(StimFreq > 1 ) #stimfreq >1 means it is a flicker
+  print(plot_flicker)
 
-
-plot_flicker = ggplot(data=df_flicker, aes(x=Time, y=Volt_0c, color=PatId)) +
-  facet_grid(Measurement_type~identifier)+
-  geom_line(show.legend = FALSE)
-
-plot_flicker
-
-#filtering the flicker waveforms
-flicker_lpf= filtfilt(bf1, df_flicker$Volt_0c) #lpf = low-pass filtered
-
-flicker_hpf= filtfilt(bf2, flicker_lpf)
-
-#add new data to our df
-df_flicker$flicker_lpf= flicker_lpf
-df_flicker$flicker_hpf= flicker_hpf
+  # Match the original metadata-merge order and filter the concatenated traces.
+  # Filter each sampling rate as a separate series at the interval from the CSV header.
+  flicker_order = with(df_flicker, order(identifier, Measurement_type, StimFreq, PatId, waveform_id, Time))
+  df_flicker = df_flicker[flicker_order, ] %>%
+    group_by(sample_interval_ms) %>%
+    mutate(flicker_lpf = filter_waveform(Volt_0c, first(sample_interval_ms), lowpass, "low"),
+           flicker_hpf = filter_waveform(flicker_lpf, first(sample_interval_ms), highpass, "high")) %>%
+    ungroup()
+} else {
+  print("No flicker waveforms in this dataset.")
+}
 ```
 
 
 ```{r check_flicker_filter} 
+if (has_flicker) {
+  flicker_plot_hpf = ggplot(data=df_flicker, aes(x=Time, y=flicker_hpf, color=PatId, group=waveform_id)) +
+    facet_grid(Measurement_type~identifier)+
+    geom_line(show.legend = FALSE)
 
-flicker_plot_hpf = ggplot(data=df_flicker, aes(x=Time, y=flicker_hpf, color=PatId)) +
-  facet_grid(Measurement_type~identifier)+
-  geom_line(show.legend = FALSE)
-
-flicker_plot_hpf
-
+  flicker_plot_hpf
+}
 ```
 
 
 ```{r flicker_peaks}
-#finding peaks and freq of flicker data
+if (has_flicker) {
+  flicker_peaks = df_flicker %>%
+    group_by(sample_interval_ms) %>%
+    dplyr::filter(row_number() %in% (which(diff(sign(diff(flicker_hpf))) == -2) + 1L),
+                  Time > flicker_start_ms) %>%
+    group_by(waveform_id) %>%
+    top_n(3, flicker_hpf) %>%
+    ungroup()
 
-#find peaks
-flicker_maximas = df_flicker[which(diff(sign(diff(df_flicker$flicker_hpf)))==-2)+1,]
-
-flicker_maximas = subset(flicker_maximas, select = c(identifier, Measurement_type, StimFreq, PatId, flicker_hpf, Time) )
-names(flicker_maximas)[names(flicker_maximas) == "flicker_hpf"] = "maximas"
-
-flicker_maximas = flicker_maximas %>%
-  dplyr::filter(Time>20)
-
-#find the top 3 peaks -- this should already be achieved by filtering time>20, but is just a failsafe in case of weird ERG data.
-flicker_peaks = flicker_maximas %>%
-  group_by(identifier, Measurement_type, StimFreq, PatId)%>%
-  top_n(3, maximas) #highest peaks
-
-#find valleys
-flicker_minimas = df_flicker[which(diff(sign(diff(df_flicker$flicker_hpf)))==+2)-1,]
-
-flicker_minimas = subset(flicker_minimas, select = c(identifier, Measurement_type, StimFreq, PatId, flicker_hpf, Time) )
-names(flicker_minimas)[names(flicker_minimas) == "flicker_hpf"] = "minimas"
-
-#find the best valleys
-flicker_valleys = flicker_minimas %>%
-  group_by(identifier, Measurement_type, StimFreq, PatId)%>%
-  top_n(3, -minimas) #deepest valleys
-
-
+  flicker_valleys = df_flicker %>%
+    group_by(sample_interval_ms) %>%
+    dplyr::filter(row_number() %in% (which(diff(sign(diff(flicker_hpf))) == 2) - 1L)) %>%
+    group_by(waveform_id) %>%
+    top_n(3, -flicker_hpf) %>%
+    ungroup()
+}
 ```
 
 ```{r stats_flicker, include=FALSE}
-#getting data for statistics
+flicker_stats = tibble()
 
-#finding the frequency of the flicker response waves
+if (has_flicker) {
+  #Use the zero-centered voltages at the selected samples. As before, frequency
+  #uses the time between the first and third peaks as two periods.
+  flicker_stats = flicker_peaks %>%
+    group_by(across(all_of(waveform_keys))) %>%
+    summarise(min = min(Time), max = max(Time), sum_peaks = sum(Volt_0c),
+              peak2 = Volt_0c[min(2L, n())], .groups = "drop")
+  flicker_stats$freq = 1000 / ((flicker_stats$max - flicker_stats$min) / 2)
 
-flicker_stats = flicker_peaks %>%
-  group_by(identifier, StimFreq, PatId, Measurement_type) %>%
-  summarise_at(vars(Time), list(min=min, max=max))
+  flicker_valley_stats = flicker_valleys %>%
+    group_by(waveform_id) %>%
+    summarise(sum_vals = sum(Volt_0c), valley2 = Volt_0c[min(2L, n())], .groups = "drop")
 
-flicker_stats$freq = 1000/((flicker_stats$max-flicker_stats$min)/2)
+  flicker_stats = flicker_stats %>%
+    inner_join(flicker_valley_stats, by = "waveform_id") %>%
+    mutate(avg_amp = (sum_peaks - sum_vals) / 3,
+           peak2_amp = peak2 - valley2)
 
-#calculating the average amplitude of the waves
+  #renaming for clarity
+  names(flicker_stats)[names(flicker_stats) == "min"] = "first_peak_time"
 
-#first, find the true values of peaks and valleys
-list_flickerpeak = list()
+  #removing uninteresting data
+  flicker_stats = subset(flicker_stats, select = -c(max) )
 
-for (i in 1:nrow(flicker_peaks)){
-  row = flicker_peaks[i,]
-  subset = dplyr::filter(df_flicker, identifier == row$identifier & StimFreq == row$StimFreq & Measurement_type == row$Measurement_type & PatId == row$PatId)
-  flickerpeak_volt = approx(subset$Time, subset$Volt_0c, row$Time, method="linear")
-  list_flickerpeak[[i]] = flickerpeak_volt$y
-  print(ifelse(nrow(subset) == 512, "Done! Continuing...", "ERROR! Wrong number of measurements."))
+  flicker_stats[c('eye', 'type', 'stimulus')] = str_split_fixed(flicker_stats$Measurement_type, ' ', 3)
+
+  flicker_stats = flicker_stats[c('identifier', 'PatId', 'eye', 'type', 'StimFreq','stimulus', 'first_peak_time', 'avg_amp', 'freq', 'peak2_amp')]
+
+  #adding patient data
+  flicker_stats = merge(flicker_stats,patient_info,by=c("identifier","PatId"))
+
+  flicker_stats = flicker_stats %>% mutate (treatment =
+                     case_when(eye == "L-2" ~ treatment_left,
+                               eye == "R-1" ~ treatment_right,
+                               .default = NA))
+
+  flicker_stats = subset(flicker_stats, select = -c(treatment_left, treatment_right) )
+
+  flicker_stats = flicker_stats[c('identifier', 'gender', 'genotype', 'treatment', 'StimFreq', 'PatId', 'timespan', 'eye', 'type', 'stimulus', 'first_peak_time', 'avg_amp', 'freq', 'peak2_amp')]
 }
-print("Finished processing flicker waveform peaks.")
+```
 
-list_flickerpeak = unlist(list_flickerpeak)
-
-flicker_peaks$maximas_0c = list_flickerpeak
-
-flicker_peak2 = flicker_peaks %>%
-  group_by(identifier, Measurement_type, StimFreq, PatId) %>%
-  dplyr::filter(n() == 1L | row_number() == 2L) %>%
-  ungroup()
-
-list_flickerval = list()
-
-for (i in 1:nrow(flicker_valleys)){
-  row = flicker_valleys[i,]
-  subset = dplyr::filter(df_flicker, identifier == row$identifier & StimFreq == row$StimFreq & Measurement_type == row$Measurement_type & PatId == row$PatId)
-  flickerval_volt = approx(subset$Time, subset$Volt_0c, row$Time, method="linear")
-  list_flickerval[[i]] = flickerval_volt$y
-  print(ifelse(nrow(subset) == 512, "Done! Continuing...", "ERROR! Wrong number of measurements."))
+```{r export_measurements, include=FALSE}
+write.xlsx(ERG_data, file = output_workbook, sheetName="flash", row.names=FALSE)
+if (nrow(flicker_stats)) {
+  write.xlsx(flicker_stats, file = output_workbook,
+             sheetName = "flicker", append = TRUE, row.names = FALSE)
 }
-print("Finished processing flicker waveform valleys.")
 
-list_flickerval = unlist(list_flickerval)
-
-flicker_valleys$minimas_0c = list_flickerval
-
-flicker_val2 = flicker_valleys %>%
-  group_by(identifier, Measurement_type, StimFreq, PatId) %>%
-  dplyr::filter(n() == 1L | row_number() == 2L) %>%
-  ungroup()
-
-#now add the data to a frame and sum peaks and valleys together
-flicker_statspeak = flicker_peaks %>%
-  group_by(identifier, StimFreq, PatId, Measurement_type) %>%
-  summarise_at(vars(maximas_0c), list(sum_peaks = sum))
-
-flicker_statsval = flicker_valleys %>%
-  group_by(identifier, StimFreq, PatId, Measurement_type) %>%
-  summarise_at(vars(minimas_0c), list(sum_vals = sum))
-
-flicker_statsamp = merge(flicker_statsval,flicker_statspeak,by=c("identifier","Measurement_type","StimFreq", "PatId"))
-
-#find avg amplitude by subtracting valleys from peaks and dividing by 3 (nr of peaks/valleys)
-flicker_statsamp$avg_amp = (flicker_statsamp$sum_peaks - flicker_statsamp$sum_vals)/3
-
-flicker_statsamp = subset(flicker_statsamp, select = c(identifier, Measurement_type, StimFreq, PatId, avg_amp) )
-
-#find amp of second peak
-
-flicker_2 = merge(flicker_peak2, flicker_val2, by=c("identifier","Measurement_type", "StimFreq","PatId"))
-
-flicker_2$peak2_amp = flicker_2$maximas_0c - flicker_2$minimas_0c
-
-flicker_2 = subset(flicker_2, select = c(identifier, Measurement_type, StimFreq, PatId, peak2_amp) )
-
-#adding this data to the stats dataset
-flicker_stats = merge(flicker_stats,flicker_statsamp,by=c("identifier","Measurement_type", "StimFreq","PatId"))
-flicker_stats = merge(flicker_stats,flicker_2,by=c("identifier","Measurement_type", "StimFreq","PatId"))
-
-#renaming for clarity
-names(flicker_stats)[names(flicker_stats) == "min"] = "first_peak_time"
-
-#removing uninteresting data
-flicker_stats = subset(flicker_stats, select = -c(max) )
-
-flicker_stats[c('eye', 'type', 'stimulus')] = str_split_fixed(flicker_stats$Measurement_type, ' ', 3)
-
-flicker_stats = flicker_stats[c('identifier', 'PatId', 'eye', 'type', 'StimFreq','stimulus', 'first_peak_time', 'avg_amp', 'freq', 'peak2_amp')]
-
-#adding patient data
-flicker_stats = merge(flicker_stats,patient_info,by=c("identifier","PatId"))
-
-flicker_stats = flicker_stats %>% mutate (treatment = 
-                   case_when(eye == "L-2" ~ treatment_left,
-                             eye == "R-1" ~ treatment_right,
-                             .default = NA))
-
-flicker_stats = subset(flicker_stats, select = -c(treatment_left, treatment_right) )
-
-flicker_stats = flicker_stats[c('identifier', 'gender', 'genotype', 'treatment', 'StimFreq', 'PatId', 'timespan', 'eye', 'type', 'stimulus', 'first_peak_time', 'avg_amp', 'freq', 'peak2_amp')]
-
-write.xlsx(ERG_data, file = file.path(output_folder, "output.xlsx"), sheetName="flash", row.names=FALSE)
-write.xlsx(flicker_stats, file = file.path(output_folder, "output.xlsx"), sheetName="flicker", append=TRUE, row.names=FALSE)
-
-if(exists("to_remove")){
-  
-to_remove = to_remove %>%
-  dplyr::ungroup()
-
-write.xlsx(as.data.frame(to_remove), file = file.path(output_folder, "output.xlsx"), sheetName="Removed_artifacts", append=TRUE, row.names=FALSE)
-  
+if (remove_artifacts && nrow(to_remove) > 0L) {
+  write.xlsx(as.data.frame(to_remove), file = output_workbook,
+             sheetName = "Removed_artifacts", append = TRUE, row.names = FALSE)
 }
 ```
 
 
-### ANOVA for b-wave amplitude
+```{r flash_analysis_helpers, include=FALSE}
+# A single experimental group can yield waveform measurements without an ANOVA.
+format_anova_p_values = function(results) {
+  if (!nrow(results)) {
+    return(results)
+  }
+  results %>%
+    dplyr::mutate(p.value.display = paste0(
+      format.pval(p.value, digits = 2, eps = 0.001, nsmall = 3),
+      case_when(
+        p.value < 0.001 ~ "***",
+        p.value < 0.01 ~ "**",
+        p.value < 0.05 ~ "*",
+        TRUE ~ ""
+      )
+    ))
+}
 
-#### Graphical view of data (b-wave amplitude)
-*Shown are the average b-wave amplitudes per group with SE errorbars. The numbers at the top describe the light intensity.*
+export_tukey_results = function(results, sheet) {
+  if (!nrow(results)) {
+    return(results)
+  }
+  write.xlsx(as.data.frame(results), file = output_workbook,
+             sheetName = sheet, append = TRUE, row.names = FALSE)
+  dplyr::filter(results, str_detect(adj.p.value, "\\*"))
+}
 
-```{r bwave_stats, results='hide'}
 ERG_data$.data[[grouping_var]]=as.factor(ERG_data$.data[[grouping_var]])
 ERG_data$timespan=as.factor(ERG_data$timespan)
 
@@ -922,370 +717,257 @@ data_summary = function(data, varname, groupnames){
   data_sum = rename(data_sum, c("mean" = varname))
   return(data_sum)
 }
-  
 
-bwave_data = data_summary(ERG_data, varname="bwave", 
-                    groupnames=c("stimulus", "timespan", "type", grouping_var))
+analyse_flash_outcome = function(data, outcome, title, y_label, tukey_sheet, anova_sheet = NULL) {
+  outcome_plot = NULL
+  if (any(is.finite(data[[outcome]]))) {
+    summary_data = data_summary(data, outcome,
+                                unique(c("stimulus", "timespan", "type", grouping_var)))
+    outcome_plot = ggplot(summary_data, aes(x = timespan, y = .data[[outcome]],
+                                           group = .data[[grouping_var]], color = .data[[grouping_var]])) +
+      facet_wrap(~ stimulus + type, scales = "free_y") +
+      geom_line() +
+      geom_point() +
+      geom_errorbar(aes(ymin = .data[[outcome]] - SE, ymax = .data[[outcome]] + SE), width = 0.1) +
+      labs(title = title, x = time_label, y = y_label) +
+      theme_linedraw()
+  }
 
+  formula = reformulate(paste(grouping_var, "* timespan"), response = outcome)
+  models = data %>%
+    dplyr::filter(is.finite(.data[[outcome]]), !is.na(.data[[grouping_var]]), !is.na(timespan)) %>%
+    group_by(stimulus, type) %>%
+    nest() %>%
+    dplyr::mutate(model = map(data, function(records) {
+      if (n_distinct(records[[grouping_var]]) < 2L || n_distinct(records$timespan) < 2L) {
+        return(NULL)
+      }
+      fitted_model = aov(formula, data = records)
+      if (df.residual(fitted_model) > 0L) fitted_model
+    })) %>%
+    dplyr::filter(map_lgl(model, ~ !is.null(.x))) %>%
+    ungroup()
 
-  
-bwave_stimulus = ggplot(data=bwave_data, aes(x=timespan, y=bwave, group=.data[[grouping_var]], color=.data[[grouping_var]])) +
-  facet_wrap(.~stimulus+type, scales="free_y")+
-  geom_line(aes(color=.data[[grouping_var]]))+
-  geom_point()+
-  geom_errorbar(aes(ymin=bwave-SE, ymax=bwave+SE), width=.1)+
-  labs(title="b-wave amplitude after different stimuli",
-        x =time_label, y = "b-wave (μV)")+
-  theme_linedraw()
+  anova = models %>%
+    dplyr::transmute(stimulus, type, results = map(model, broom::tidy)) %>%
+    unnest(results) %>%
+    format_anova_p_values()
 
-bwave_stimulus 
-
-#ANOVA formula
-anova_formula <- as.formula(
-  paste("bwave ~", grouping_var, "* timespan")
-)
-
-# run ANOVA for each stimulus
-anova_results <- ERG_data %>%
-  group_by(stimulus, type) %>%
-  nest() %>%
-  mutate(
-    n_groups = map_int(data, ~ n_distinct(.x[[grouping_var]])), #makes sure the code doesnt crash if you have one stimulus with only one group
-    model = map(
-      data,
-      ~ if (n_distinct(.x[[grouping_var]]) >= 2) {
-          aov(anova_formula, data = .x)
-        } else {
-          NULL
-        }
-    ),
-    anova_table = map(
-      model,
-      ~ if (is.null(.x)) {
-          NULL
-        } else {
-          broom::tidy(.x)
-        }
-    )
-  )
-
-anova_summary = anova_results %>%
-  select(stimulus, type, anova_table) %>%
-  unnest(anova_table) %>%
-  mutate(
-    p.value.display = paste0(
-      format.pval(
-        p.value,
-        digits = 2,
-        eps = 0.001,
-        nsmall = 3
-      ),
-      
-      case_when(
-        p.value < 0.001 ~ "***",
-        p.value < 0.01  ~ "**",
-        p.value < 0.05  ~ "*",
-        TRUE ~ ""
-      )
-    )
-  )
-
-anova_results_filtered <- anova_results %>%
-  dplyr::filter(map_lgl(model, ~ !is.null(.x)))
-
-#run Tukey
-tukey_results <- anova_results_filtered %>%
-  mutate(
-    tukey = map(model, ~ TukeyHSD(.x)),
-    
-    tukey_table = map(tukey, ~ {
-      broom::tidy(.x) %>%
-        mutate(
-          adj.p.value = paste0(
-            format.pval(
-              adj.p.value,
-              digits = 2,
-              eps = 0.001,
-              nsmall = 3
-            ),
-            
-            case_when(
-              as.numeric(adj.p.value) < 0.001 ~ "***",
-              as.numeric(adj.p.value) < 0.01  ~ "**",
-              as.numeric(adj.p.value) < 0.05  ~ "*",
-              TRUE ~ ""
-            )
+  tukey = models %>%
+    dplyr::transmute(stimulus, type, results = map(model, function(fitted_model) {
+      broom::tidy(TukeyHSD(fitted_model)) %>%
+        dplyr::mutate(adj.p.value = paste0(
+          format.pval(adj.p.value, digits = 2, eps = 0.001, nsmall = 3),
+          case_when(
+            adj.p.value < 0.001 ~ "***",
+            adj.p.value < 0.01 ~ "**",
+            adj.p.value < 0.05 ~ "*",
+            TRUE ~ ""
           )
-        )
-    })
-  )
+        ))
+    })) %>%
+    unnest(results)
 
-tukey_results = tukey_results %>%
-  mutate(
-    flextable = map(tukey_table, flextable)
-  )
+  if (!is.null(anova_sheet) && nrow(anova)) {
+    write.xlsx(as.data.frame(anova), file = output_workbook, sheetName = anova_sheet,
+               append = TRUE, row.names = FALSE)
+  }
+  tukey_significant = export_tukey_results(tukey, tukey_sheet)
 
-all_tukey = tukey_results %>%
-  select(stimulus, type, tukey_table) %>%
-  unnest(tukey_table)
+  list(plot = outcome_plot, anova = anova, tukey = tukey_significant, models = models)
+}
 
-tukey_signif = all_tukey %>%
-  dplyr::filter(stringr::str_detect(adj.p.value, "\\*"))
-
-write.xlsx(as.data.frame(all_tukey),file = file.path(output_folder, "output.xlsx"), sheetName="bwave_pval", append=TRUE, row.names=FALSE)
-
-```
-
-***
-
-#### Results of ANOVA (b-wave amplitude)
-
-model information:
-* assumes equal groups (all combinations of timespan x grouping_var should have equal participants)
-* assumes an interaction between timespan x grouping_var
-* assumes normality and homoscedasticity. 
-
-The ANOVA is run separately for each stimulus.
-
-```{r anova_bwave}
-anova_summary
-```
-
-***
-
-#### Comparisons of all groups (b-wave amplitude)
-##### *only significant results are shown*
-
-```{r anova_tuk_bwave}
-
-tukey_signif
-```
-
-***
-
-#### Plots to check data quality (b-wave amplitude)
-
-##### *Residuals vs fitted should be a horizontal line with data points distributed more or less evenly around it. Visible numbers are outliers. Consider removing these.*
-
-##### *Q-Q plot should show all data points approximately in a straight line at a 45 degree angle. Large skews mean the data are not normally distributed. Consider a non-parametric approach.*
-
-*note: if you have many (near-)blind rats and just a few healthy rats, expect the QQ plot to be heavy-tailed and there to be a few outliers.*
-
-for more information on Q-Q plots and how to interpret them, check this [link](https://www.ucd.ie/ecomodel/Resources/QQplots_WebVersion.html)
-
-```{r bwave_normality}
-
-anova_results_filtered %>%
-  mutate(
-    plot_title = paste("Stimulus:", stimulus,
-                       "| Type:", type)
-  ) %>%
-  pwalk(function(model, plot_title, ...) {
-
-    par(mfrow = c(1, 2))  # side-by-side plots
-
-    # Residuals vs fitted
-    plot(
-      model,
-      which = 1,
-      main = paste("Residuals vs Fitted\n", plot_title)
-    )
-
-    # QQ plot
-    plot(
-      model,
-      which = 2,
-      main = paste("QQ Plot\n", plot_title)
-    )
+plot_flash_diagnostics = function(models) {
+  if (!nrow(models)) {
+    return(invisible(NULL))
+  }
+  previous_layout = par(mfrow = c(1, 2))
+  on.exit(par(previous_layout))
+  pwalk(list(models$model, models$stimulus, models$type), function(model, stimulus, type) {
+    title = paste(stimulus, type, sep = " | ")
+    plot(model, which = 1, main = paste("Residuals vs fitted", title, sep = "\n"))
+    if (any(is.finite(rstandard(model)))) {
+      plot(model, which = 2, main = paste("Q–Q plot", title, sep = "\n"))
+    }
   })
+}
+```
 
+### ANOVA for b-wave amplitude
+
+#### Graphical view of data
+
+Group means with standard error bars are shown for each stimulus and adaptation type.
+
+```{r bwave_amplitude_plot}
+bwave_amplitude = analyse_flash_outcome(
+  ERG_data, "bwave", "b-wave amplitude after different stimuli", "b-wave amplitude (µV)",
+  "bwave_pval"
+)
+if (is.null(bwave_amplitude$plot)) {
+  print("No valid b-wave amplitude measurements.")
+} else {
+  bwave_amplitude$plot
+}
+```
+
+#### Results of ANOVA
+
+The model tests the grouping variable, time point and their interaction for each stimulus and adaptation type.
+
+```{r bwave_amplitude_anova}
+if (nrow(bwave_amplitude$anova)) {
+  bwave_amplitude$anova
+} else {
+  print("No ANOVA results. The model requires measurements across groups and time points with residual degrees of freedom.")
+}
+```
+
+#### Tukey comparisons
+
+Significant contrasts are shown below. The Excel workbook contains all comparisons.
+
+```{r bwave_amplitude_tukey}
+bwave_amplitude$tukey
+```
+
+#### Residual and Q–Q plots
+
+```{r bwave_amplitude_normality}
+plot_flash_diagnostics(bwave_amplitude$models)
 ```
 
 ### ANOVA for a-wave amplitude
 
-#### Graphical view of data (a-wave amplitude)
-*Shown are the average b-wave amplitudes per group with SE errorbars. The numbers at the top describe the light intensity.*
+#### Graphical view of data
 
-```{r awave_stats, results='hide'}
+Group means with standard error bars are shown for each stimulus and adaptation type.
 
-awave_data = data_summary(ERG_data, varname="awave", 
-                     groupnames=c("stimulus", "timespan", "type", grouping_var))
-
-
-awave_stimulus = ggplot(data=awave_data, aes(x=timespan, y=awave, group=.data[[grouping_var]], color=.data[[grouping_var]])) +
-  facet_wrap(.~stimulus+type, scales="free_y")+
-  geom_line(aes(color=.data[[grouping_var]]))+
-  geom_point()+
-  geom_errorbar(aes(ymin=awave-SE, ymax=awave+SE), width=.1)+
-  labs(title="a-wave amplitude after different stimuli",
-        x =time_label, y = "a-wave (μV)")+
-    theme_linedraw()
-
-awave_stimulus
-
-
-#ANOVA formula
-anova_formula_awave <- as.formula(
-  paste("awave ~", grouping_var, "* timespan")
+```{r awave_amplitude_plot}
+awave_amplitude = analyse_flash_outcome(
+  ERG_data, "awave", "a-wave amplitude after different stimuli", "a-wave amplitude (µV)",
+  "awave_pval"
 )
-
-# run ANOVA for each stimulus
-anova_results_awave = ERG_data %>%
-  group_by(stimulus, type) %>%
-  nest() %>%
-  mutate(
-    n_groups = map_int(data, ~ n_distinct(.x[[grouping_var]])), #makes sure the code doesnt crash if you have one stimulus with only one group
-    model = map(
-      data,
-      ~ if (n_distinct(.x[[grouping_var]]) >= 2) {
-          aov(anova_formula_awave, data = .x)
-        } else {
-          NULL
-        }
-    ),
-    anova_table = map(
-      model,
-      ~ if (is.null(.x)) {
-          NULL
-        } else {
-          broom::tidy(.x)
-        }
-    )
-  )
-
-anova_summary_awave = anova_results_awave %>%
-  select(stimulus, type, anova_table) %>%
-  unnest(anova_table) %>%
-  mutate(
-    p.value.display = paste0(
-      format.pval(
-        p.value,
-        digits = 2,
-        eps = 0.001,
-        nsmall = 3
-      ),
-      
-      case_when(
-        p.value < 0.001 ~ "***",
-        p.value < 0.01  ~ "**",
-        p.value < 0.05  ~ "*",
-        TRUE ~ ""
-      )
-    )
-  )
-
-anova_results_awave_filtered = anova_results_awave %>%
-  dplyr::filter(map_lgl(model, ~ !is.null(.x)))
-
-
-#run Tukey
-tukey_results_awave = anova_results_awave_filtered %>%
-  mutate(
-    tukey = map(model, ~ TukeyHSD(.x)),
-    
-    tukey_table = map(tukey, ~ {
-      broom::tidy(.x) %>%
-        mutate(
-          adj.p.value = paste0(
-            format.pval(
-              adj.p.value,
-              digits = 2,
-              eps = 0.001,
-              nsmall = 3
-            ),
-            
-            case_when(
-              as.numeric(adj.p.value) < 0.001 ~ "***",
-              as.numeric(adj.p.value) < 0.01  ~ "**",
-              as.numeric(adj.p.value) < 0.05  ~ "*",
-              TRUE ~ ""
-            )
-          )
-        )
-    })
-  )
-
-tukey_results_awave = tukey_results_awave %>%
-  mutate(
-    flextable = map(tukey_table, flextable)
-  )
-
-all_tukey_awave = tukey_results_awave %>%
-  select(stimulus, type, tukey_table) %>%
-  unnest(tukey_table)
-
-
-tukey_awave_signif = all_tukey_awave %>%
-  dplyr::filter(stringr::str_detect(adj.p.value, "\\*"))
-
-
-
-write.xlsx(as.data.frame(all_tukey_awave),file = file.path(output_folder, "output.xlsx"), sheetName="awave_pval", append=TRUE, row.names=FALSE)
+if (is.null(awave_amplitude$plot)) {
+  print("No valid a-wave amplitude measurements.")
+} else {
+  awave_amplitude$plot
+}
 ```
 
-***
+#### Results of ANOVA
 
-#### Results of ANOVA (a-wave amplitude)
+The model tests the grouping variable, time point and their interaction for each stimulus and adaptation type.
 
-model information:
-* assumes equal groups (all combinations of timespan x grouping_var should have equal participants)
-* assumes an interaction between timespan x grouping_var
-* assumes normality and homoscedasticity. 
-
-```{r anova_awave}
-anova_summary_awave
+```{r awave_amplitude_anova}
+if (nrow(awave_amplitude$anova)) {
+  awave_amplitude$anova
+} else {
+  print("No ANOVA results. The model requires measurements across groups and time points with residual degrees of freedom.")
+}
 ```
 
-***
+#### Tukey comparisons
 
-#### Comparisons of all groups (a-wave amplitude)
-##### *only significant results are shown*
+Significant contrasts are shown below. The Excel workbook contains all comparisons.
 
-```{r anova_tuk_awave}
-
-tukey_awave_signif
+```{r awave_amplitude_tukey}
+awave_amplitude$tukey
 ```
 
-***
+#### Residual and Q–Q plots
 
-#### Plots to check data quality (a-wave amplitude)
-
-##### *Residuals vs fitted should be a horizontal line with data points distributed more or less evenly around it. Visible numbers are outliers. Consider removing these.*
-
-##### *Q-Q plot should show all data points approximately in a straight line at a 45 degree angle. Large skews mean the data are not normally distributed. Consider a non-parametric approach.*
-
-*note: if you have many (blind) knockout rats and just a few WT rats, expect the QQ plot to be heavy-tailed and there to be a few outliers.*
-
-for more information on Q-Q plots and how to interpret them, check this [link](https://www.ucd.ie/ecomodel/Resources/QQplots_WebVersion.html)
-
-```{r awave_normality}
-
-anova_results_awave_filtered %>%
-  mutate(
-    plot_title = paste("Stimulus:", stimulus,
-                       "| Type:", type)
-  ) %>%
-  pwalk(function(model, plot_title, ...) {
-
-    par(mfrow = c(1, 2))  # side-by-side plots
-
-    # Residuals vs fitted
-    plot(
-      model,
-      which = 1,
-      main = paste("Residuals vs Fitted\n", plot_title)
-    )
-
-    # QQ plot
-    plot(
-      model,
-      which = 2,
-      main = paste("QQ Plot\n", plot_title)
-    )
-  })
-
+```{r awave_amplitude_normality}
+plot_flash_diagnostics(awave_amplitude$models)
 ```
 
+### ANOVA for b-wave implicit time
+
+#### Graphical view of data
+
+Group means with standard error bars are shown for each stimulus and adaptation type.
+
+```{r bwave_timing_plot}
+bwave_timing = analyse_flash_outcome(
+  ERG_data, "bwave_imp_time", "b-wave implicit time after different stimuli", "b-wave implicit time (ms)",
+  "bwave_imp_time_tukey", "bwave_imp_time_anova"
+)
+if (is.null(bwave_timing$plot)) {
+  print("No valid b-wave implicit time measurements.")
+} else {
+  bwave_timing$plot
+}
+```
+
+#### Results of ANOVA
+
+The model tests the grouping variable, time point and their interaction for each stimulus and adaptation type.
+
+```{r bwave_timing_anova}
+if (nrow(bwave_timing$anova)) {
+  bwave_timing$anova
+} else {
+  print("No ANOVA results. The model requires measurements across groups and time points with residual degrees of freedom.")
+}
+```
+
+#### Tukey comparisons
+
+Significant contrasts are shown below. The Excel workbook contains all comparisons.
+
+```{r bwave_timing_tukey}
+bwave_timing$tukey
+```
+
+#### Residual and Q–Q plots
+
+```{r bwave_timing_normality}
+plot_flash_diagnostics(bwave_timing$models)
+```
+
+### ANOVA for a-wave implicit time
+
+#### Graphical view of data
+
+Group means with standard error bars are shown for each stimulus and adaptation type.
+
+```{r awave_timing_plot}
+awave_timing = analyse_flash_outcome(
+  ERG_data, "awave_imp_time", "a-wave implicit time after different stimuli", "a-wave implicit time (ms)",
+  "awave_imp_time_tukey", "awave_imp_time_anova"
+)
+if (is.null(awave_timing$plot)) {
+  print("No valid a-wave implicit time measurements.")
+} else {
+  awave_timing$plot
+}
+```
+
+#### Results of ANOVA
+
+The model tests the grouping variable, time point and their interaction for each stimulus and adaptation type.
+
+```{r awave_timing_anova}
+if (nrow(awave_timing$anova)) {
+  awave_timing$anova
+} else {
+  print("No ANOVA results. The model requires measurements across groups and time points with residual degrees of freedom.")
+}
+```
+
+#### Tukey comparisons
+
+Significant contrasts are shown below. The Excel workbook contains all comparisons.
+
+```{r awave_timing_tukey}
+awave_timing$tukey
+```
+
+#### Residual and Q–Q plots
+
+```{r awave_timing_normality}
+plot_flash_diagnostics(awave_timing$models)
+```
 
 ### ANOVA for flicker peak2 amplitude
 
@@ -1293,122 +975,104 @@ anova_results_awave_filtered %>%
 
 
 ```{r flicker_stats, results='hide'}
-flicker_stats$.data[[grouping_var]]=as.factor(flicker_stats$.data[[grouping_var]])
-flicker_stats$timespan=as.factor(flicker_stats$timespan)
+if (nrow(flicker_stats) > 0L) {
+  flicker_stats$.data[[grouping_var]]=as.factor(flicker_stats$.data[[grouping_var]])
+  flicker_stats$timespan=as.factor(flicker_stats$timespan)
 
-flicker_data = data_summary(flicker_stats, varname="avg_amp", 
-                     groupnames=c("stimulus", "timespan", "type", "StimFreq",grouping_var))
+  flicker_data = data_summary(flicker_stats, varname="avg_amp",
+                       groupnames=c("stimulus", "timespan", "type", "StimFreq",grouping_var))
 
-flicker_stimulus = ggplot(data=flicker_data, aes(x=timespan, y=avg_amp, group=.data[[grouping_var]], color=.data[[grouping_var]])) +
-  geom_line(aes(color=.data[[grouping_var]]))+
-  facet_wrap(.~stimulus+StimFreq+type, labeller = label_both)+
-  geom_point()+
-  geom_errorbar(aes(ymin=avg_amp-SE, ymax=avg_amp+SE), width=.1)+
-  labs(title="average amplitude after flicker stimulus",
-        x =time_label, y = "Average amplitude (μV)")+
-  theme_linedraw()
+  flicker_stimulus = ggplot(data=flicker_data, aes(x=timespan, y=avg_amp, group=.data[[grouping_var]], color=.data[[grouping_var]])) +
+    geom_line(aes(color=.data[[grouping_var]]))+
+    facet_wrap(.~stimulus+StimFreq+type, labeller = label_both)+
+    geom_point()+
+    geom_errorbar(aes(ymin=avg_amp-SE, ymax=avg_amp+SE), width=.1)+
+    labs(title="average amplitude after flicker stimulus",
+          x =time_label, y = "Average amplitude (μV)")+
+    theme_linedraw()
 
-flicker_stimulus
+  print(flicker_stimulus)
 
-flicker_data$.data[[grouping_var]]=as.factor(flicker_data$.data[[grouping_var]])
-flicker_data$timespan=as.factor(flicker_data$timespan)
+  flicker_data$.data[[grouping_var]]=as.factor(flicker_data$.data[[grouping_var]])
+  flicker_data$timespan=as.factor(flicker_data$timespan)
 
-#ANOVA formula
-anova_formula_flicker <- as.formula(
-  paste("avg_amp ~", grouping_var, "* timespan")
-)
-
-# run ANOVA for each stimulus
-anova_results_flicker = flicker_stats %>%
-  group_by(stimulus, type, StimFreq) %>%
-  nest() %>%
-  mutate(
-    n_groups = map_int(data, ~ n_distinct(.x[[grouping_var]])), #makes sure the code doesnt crash if you have one stimulus with only one group
-    model = map(
-      data,
-      ~ if (n_distinct(.x[[grouping_var]]) >= 2) {
-          aov(anova_formula_flicker, data = .x)
-        } else {
-          NULL
-        }
-    ),
-    anova_table = map(
-      model,
-      ~ if (is.null(.x)) {
-          NULL
-        } else {
-          broom::tidy(.x)
-        }
-    )
+  #ANOVA formula
+  anova_formula_flicker <- as.formula(
+    paste("avg_amp ~", grouping_var, "* timespan")
   )
 
-anova_summary_flicker = anova_results_flicker %>%
-  select(stimulus, type, StimFreq, anova_table) %>%
-  unnest(anova_table) %>%
-  mutate(
-    p.value.display = paste0(
-      format.pval(
-        p.value,
-        digits = 2,
-        eps = 0.001,
-        nsmall = 3
+  # run ANOVA for each stimulus
+  anova_results_flicker = flicker_stats %>%
+    group_by(stimulus, type, StimFreq) %>%
+    nest() %>%
+    mutate(
+      n_groups = map_int(data, ~ n_distinct(.x[[grouping_var]])), #makes sure the code doesnt crash if you have one stimulus with only one group
+      model = map(
+        data,
+        ~ if (n_distinct(.x[[grouping_var]]) >= 2) {
+            aov(anova_formula_flicker, data = .x)
+          } else {
+            NULL
+          }
       ),
-      
-      case_when(
-        p.value < 0.001 ~ "***",
-        p.value < 0.01  ~ "**",
-        p.value < 0.05  ~ "*",
-        TRUE ~ ""
+      anova_table = map(
+        model,
+        ~ if (is.null(.x)) {
+            NULL
+          } else {
+            broom::tidy(.x)
+          }
       )
     )
-  )
 
-anova_results_flicker_filtered = anova_results_flicker %>%
-  dplyr::filter(map_lgl(model, ~ !is.null(.x)))
+  anova_summary_flicker = anova_results_flicker %>%
+    select(stimulus, type, StimFreq, anova_table) %>%
+    unnest(anova_table) %>%
+    format_anova_p_values()
+
+  anova_results_flicker_filtered = anova_results_flicker %>%
+    dplyr::filter(map_lgl(model, ~ !is.null(.x)))
 
 
 
-#run Tukey
-tukey_results_flicker = anova_results_flicker_filtered %>%
-  mutate(
-    tukey = map(model, ~ TukeyHSD(.x)),
-    
-    tukey_table = map(tukey, ~ {
-      broom::tidy(.x) %>%
-        mutate(
-          adj.p.value = paste0(
-            format.pval(
-              adj.p.value,
-              digits = 2,
-              eps = 0.001,
-              nsmall = 3
-            ),
-            
-            case_when(
-              as.numeric(adj.p.value) < 0.001 ~ "***",
-              as.numeric(adj.p.value) < 0.01  ~ "**",
-              as.numeric(adj.p.value) < 0.05  ~ "*",
-              TRUE ~ ""
+  #run Tukey
+  tukey_results_flicker = anova_results_flicker_filtered %>%
+    mutate(
+      tukey = map(model, ~ TukeyHSD(.x)),
+
+      tukey_table = map(tukey, ~ {
+        broom::tidy(.x) %>%
+          mutate(
+            adj.p.value = paste0(
+              format.pval(
+                adj.p.value,
+                digits = 2,
+                eps = 0.001,
+                nsmall = 3
+              ),
+
+              case_when(
+                as.numeric(adj.p.value) < 0.001 ~ "***",
+                as.numeric(adj.p.value) < 0.01  ~ "**",
+                as.numeric(adj.p.value) < 0.05  ~ "*",
+                TRUE ~ ""
+              )
             )
           )
-        )
-    })
-  )
+      })
+    )
 
-tukey_results_flicker = tukey_results_flicker %>%
-  mutate(
-    flextable = map(tukey_table, flextable)
-  )
+  tukey_results_flicker = tukey_results_flicker %>%
+    mutate(
+      flextable = map(tukey_table, flextable)
+    )
 
-all_tukey_flicker = tukey_results_flicker %>%
-  select(stimulus, type, StimFreq, tukey_table) %>%
-  unnest(tukey_table)
+  all_tukey_flicker = tukey_results_flicker %>%
+    select(stimulus, type, StimFreq, tukey_table) %>%
+    unnest(tukey_table)
 
-tukey_flicker_signif = all_tukey_flicker %>%
-  dplyr::filter(stringr::str_detect(adj.p.value, "\\*"))
-
-write.xlsx(as.data.frame(all_tukey_flicker),file = file.path(output_folder, "output.xlsx"), sheetName="flicker_pval", append=TRUE, row.names=FALSE)
-
+  tukey_flicker_signif = export_tukey_results(all_tukey_flicker, "flicker_pval")
+}
 ```
 
 ***
@@ -1416,7 +1080,9 @@ write.xlsx(as.data.frame(all_tukey_flicker),file = file.path(output_folder, "out
 #### Results of ANOVA (flicker peak2 amplitude)
 
 ```{r anova_flicker}
-anova_summary_flicker
+if (nrow(flicker_stats) > 0L) {
+  anova_summary_flicker
+}
 ```
 
 ***
@@ -1425,8 +1091,9 @@ anova_summary_flicker
 ##### *only significant results are shown*
 
 ```{r anova_tuk_flicker}
-
-tukey_flicker_signif
+if (nrow(flicker_stats) > 0L) {
+  tukey_flicker_signif
+}
 ```
 
 ***
@@ -1442,30 +1109,31 @@ tukey_flicker_signif
 for more information on Q-Q plots and how to interpret them, check this [link](https://www.ucd.ie/ecomodel/Resources/QQplots_WebVersion.html)
 
 ```{r flicker_normality}
-anova_results_flicker_filtered %>%
-  mutate(
-    plot_title = paste("Stimulus:", stimulus,
-                       "| Type:", type)
-  ) %>%
-  pwalk(function(model, plot_title, ...) {
+if (nrow(flicker_stats) > 0L) {
+  anova_results_flicker_filtered %>%
+    mutate(
+      plot_title = paste("Stimulus:", stimulus,
+                         "| Type:", type)
+    ) %>%
+    pwalk(function(model, plot_title, ...) {
 
-    par(mfrow = c(1, 2))  # side-by-side plots
+      par(mfrow = c(1, 2))  # side-by-side plots
 
-    # Residuals vs fitted
-    plot(
-      model,
-      which = 1,
-      main = paste("Residuals vs Fitted\n", plot_title)
-    )
+      # Residuals vs fitted
+      plot(
+        model,
+        which = 1,
+        main = paste("Residuals vs Fitted\n", plot_title)
+      )
 
-    # QQ plot
-    plot(
-      model,
-      which = 2,
-      main = paste("QQ Plot\n", plot_title)
-    )
-  })
-
+      # QQ plot
+      plot(
+        model,
+        which = 2,
+        main = paste("QQ Plot\n", plot_title)
+      )
+    })
+}
 ```
 
 
