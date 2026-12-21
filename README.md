@@ -18,7 +18,10 @@ First, fill in the pathnames to:
 2) A file containing the metadata, formatted according to the metadata_template
 3) An output folder to export the excel file to. This folder can contain other files.
 
+You can also change the name of your output file here.
+
 Second, fill in the time_label and the grouping_var to specify the set-up of your experiment (e.g. "weeks since treatment" x "treatment", or "days of age" x "genotype". Please note that the grouping_var is case sensitive and must match the label in the metadata.
+
 
 ### Running the code
 <img width="1137" height="477" alt="Screenshot 2026-07-06 at 11 06 17" src="https://github.com/user-attachments/assets/c2f6645d-61c2-43ea-aebe-874a25e16b42" />
@@ -34,7 +37,7 @@ When knitting to html, a pop-up will appear containing all the main data. Here y
 <img width="982" height="615" alt="Screenshot 2026-07-06 at 11 10 15" src="https://github.com/user-attachments/assets/3d4ef423-5887-4d96-8bcc-68a760df6777" />
 <img width="982" height="777" alt="Screenshot 2026-07-06 at 11 10 28" src="https://github.com/user-attachments/assets/d9c2edc8-21ab-45e6-8732-926eac34571b" />
 
-The html file will contain the plotted waveforms, as well as plots showing the average a- and b-wave amplitudes and the average flicker amplitude per group and timepoint. Statistics and normality tests are shown for these outcomes, but only the significant results are described in the tables to make it easier to read.
+The html file will contain the plotted waveforms, as well as plots showing the average a- and b-wave amplitudes, a- and b-wave implicit times, and the average flicker amplitude per group and timepoint. Statistics and normality tests are shown for these outcomes, but only the significant results are described in the tables to make it easier to read.
 
 <img width="1467" height="851" alt="Screenshot 2026-07-06 at 11 14 05" src="https://github.com/user-attachments/assets/020b414b-0c3f-44ef-90c7-d57478dd9b46" />
 
